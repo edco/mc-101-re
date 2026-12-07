@@ -1,6 +1,6 @@
-# Roland BMC (ESC2) SoC: System Architecture, Memory Layout & Boot Process
+# Roland BMC (Behaviour Modeling Core) SoC: System Architecture, Memory Layout & Boot Process
 
-**Target Platform**: Roland MC-101 Groovebox / Roland BMC (ESC2) Platform  
+**Target Platform**: Roland MC-101 Groovebox / Roland BMC (Behaviour Modeling Core) Platform  
 **Target Firmware**: System Version 1.82 (Build 14423, 2023-05-17)  
 **Status**: Consolidated Architectural Reference  
 
@@ -8,7 +8,7 @@
 
 ## 1. Executive Summary & Document Scope
 
-This document provides a single, consolidated source of truth for the reverse engineering of the **Roland BMC (ESC2) System-on-Chip (SoC)** powering the Roland MC-101 (and sibling MC-707). It integrates findings across hardware DMA memory probes, silicon Boot ROM disassembly, firmware container analysis, and live multi-core debugging.
+This document provides a single, consolidated source of truth for the reverse engineering of the **Roland BMC (Behaviour Modeling Core) System-on-Chip (SoC)** powering the Roland MC-101 (and sibling MC-707). It integrates findings across hardware DMA memory probes, silicon Boot ROM disassembly, firmware container analysis, and live multi-core debugging.
 
 Specifically, this document details:
 1. **The Complete Hardware Memory & Address Range Layout** across both ARM Cortex-M4 cores, bus bridges, tightly-coupled memories (TCM), external memories, and peripheral MMIO blocks.

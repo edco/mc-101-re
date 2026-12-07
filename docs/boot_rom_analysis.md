@@ -1,6 +1,6 @@
-# Roland BMC / ESC2 Silicon Boot ROM Analysis
+# Roland BMC (Behaviour Modeling Core) Silicon Boot ROM Analysis
 
-**Target Platform**: Roland MC-101 Groovebox (Roland BMC / ESC2 SoC)  
+**Target Platform**: Roland MC-101 Groovebox (Roland BMC — Behaviour Modeling Core SoC)  
 **Binary Dump**: [`vendor/mc101_sys_v182/dumps/bootrom_full_16k.bin`](vendor/mc101_sys_v182/dumps/bootrom_full_16k.bin)  
 **Dump Timestamp**: 2026-11-01 21:00  
 **Extraction Method**: Zero-freeze Hardware DMA Extraction across AXI Matrix (DMAC1 Channel 1)  
@@ -9,7 +9,7 @@
 
 ## 1. Executive Summary
 
-We have successfully located, probed, and completely dumped the **on-chip silicon Mask Boot ROM** of the Roland BMC (ESC2) system-on-chip.
+We have successfully located, probed, and completely dumped the **on-chip silicon Mask Boot ROM** of the Roland BMC (Behaviour Modeling Core) system-on-chip.
 
 | Attribute | Specification |
 |---|---|
@@ -291,3 +291,64 @@ During Mode 4 (QSPI Boot), if Word 5 bits `[3:0] != 0`, the Boot ROM calls `0x01
   2. The hardware DES peripheral in decrypt mode reverses key order ($K_1 = [w_4, w_5], K_2 = [w_2, w_3], K_3 = [w_0, w_1]$).
   3. The hardware AXI DMA FIFO requires 32-bit word swapping ($[W_1 : W_0]$) for each 64-bit DES block.
 - **Verification**: Decrypting `vendor/mc101_sys_v182/RPG69_C0A_up.bin` yields [`vendor/mc101_sys_v182/extracts/RPG69_C0A/App1_Main_decrypted.bin`](vendor/mc101_sys_v182/extracts/RPG69_C0A/App1_Main_decrypted.bin) with a **100.0000% bit-perfect match** against live SDRAM text and live ITCM fast code, while restoring all pre-boot `.data` and `.itcm` load regions.
+
+## 7. USB Boot Modes = SPID Descriptor-Engine Path (ledger #818)
+
+Ghidra decompilation of the Boot ROM (project `MC101_sys_v182`, program
+`App1_Main_decrypted.bin`, ROM bytes resident at `0x0120_0000`; 59
+`BootRom*` functions) shows the Mode 6/8 USB boot is **not** a
+software-EP0 stack. Function map: `BootRomUsbWriterMode 0x012001A8` /
+`BootRomUsbRamBootMode 0x012001AC` → `BootRomUsbBootEntry 0x012001AE
+call → 0x012007E2` → `BootRomUsbDescSetup 0x0120381E`, with
+`BootRomUsbEpInit 0x01203B98`, `BootRomUsbIrqHdlr 0x012038BA`,
+`BootRomCodeEngineRun 0x012032D6` (record-type applicator, same
+record format as the vendor kernel's `UsbApplyDescRecords 0x60023190`),
+`BootRomUsbAckHdlr 0x012007AA`, PL080 DMA legs (`BootRomDmaXferPrep/
+Fire`, base `0x4003_1000`).
+
+Laws extracted:
+- **Descriptor publication is hardware-engine-driven**: the boot core
+  copies the 0x43-byte descriptor blob (ROM `0x01203D88`) into two RAM
+  slots, patches four EP-size bytes (`+0x39/0x3A/0x40/0x41`), and
+  publishes table pointers into the QSPI/SPID block registers
+  `0x4001_0178/17C/180/184/188/18C/190` + the CB pool
+  `0x4001_0194..1AC` (desc base/len, table count, flag). Enumeration
+  descriptors are served by the `0x4001_0000` engine, not by software
+  EP0 transactions. The CDC claim for Modes 6/8 (descriptors verified
+  in ROM #817) is therefore mask-ROM-proven for the *engine* path;
+  it is not a baseline for software-EP0 composites — the vendor kernel
+  driver band (`0x6002_2400..0x6002_39xx`) remains the software law.
+- **Clock gates**: `0x4005_4000 +0x28 |= 4` (EpInit) and `|= 8`
+  (DescSetup). mc-1r1 sets `|= 8` only (mc-101-boot-verified).
+- **SCI lane routing**: `BootRomRegStore(0x4002_6808, 5)` + SCI9 mask
+  on `0x4005_0000` (`{+0,+4,+0x14,+0x18} &= ~4`, `{+0x10} |= 4`) —
+  byte-identical to the kernel's `UsbSci9MaskClearSvc`; mc-1r1
+  replicates both.
+- **IRQs**: engine path pends **20, 107, 108** (`NvicIrqPendSet 0x14/
+  0x6b/0x6c`); vector 20 → `0x0120_3545`. Software path (mc-101-boot/
+  mc-1r1) uses IRQ 20 alone and enumerates on hardware.
+- **Handoff**: mode loops spin on `g_dwCtlHandoffTrig50` (`0x4001_0150`
+  family) and hand off via `BootRomThunkCtl54 0x0120_0044`; the code
+  engine entry point lives at `0x4001_0154`, ready flag `0x4001_0150`
+  (the SPID engine cells).
+
+### §7.1 Boot ROM slot table decoded (`0x0120_3E60`, ledger #826)
+
+The table is `[OUT slot, IN slot]` u16 pairs per EP#, words of the form
+`slot | slot<<8`: EP0 = slot 1, EP1 IN = slot 3, EP2 = (4, 6),
+EP3 = (7, 8), EP4 = (9, 10), EP6 = (11, 21), EP7 = (31, 0),
+EP8/EP10 IN = 0xA000-style high-slot words, EP11 IN = slot 10,
+**EP12 = (0, 0) — no CFG-RAM slot**, EP13/EP14 = 0.
+
+Consequences:
+- The ROM's CDC notification EP `0x0C` (EP12, int-IN mps64) is
+  **register-driven**: interrupt endpoints need no CFG-RAM slot entry.
+- The ROM's CDC data pair is EP3 OUT (slot 7) + EP4 IN (slot 10):
+  the same EP *numbers* the vendor kernel composite uses for bulk
+  (EP3/EP4, slots 2/4 in the kernel's own table at `0x60219D28`).
+- mc-1r1 EP-allocation law (#826): zone interrupt endpoints to EP12
+  (slotless), bulk to the vendor slot-pair map. The pre-#826
+  allocator gave the CDC notification EP EP4/slot 4 and pushed bulk
+  IN to EP5 (no slot pair in the kernel table -> hardware-inert,
+  STAT reads 0000), which wedged the bulk-IN FIFO gate; the panel
+  census proved it (`EP5 0000 11 N000`, `EP3 0000 10 M038`).

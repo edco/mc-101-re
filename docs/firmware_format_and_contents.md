@@ -160,6 +160,48 @@ Because the image is encrypted in **ECB mode without prior compression**, the de
 #### 4.2.5 Decryption Architecture & Tooling
 The firmware payload is decrypted using 3-Key Triple-DES (3DES-ECB) with the hardware key material extracted from Silicon Boot ROM key slot `0xB6` (`0x012034C0`). Decryption is handled cleanly by [`tools/decrypt_c0a.py`](tools/decrypt_c0a.py), producing bit-perfect plaintext identical to live runtime memory. For full mathematical details on key ordering and bus word inversion, see [`docs/core0_boot_and_memory_architecture.md`](docs/core0_boot_and_memory_architecture.md).
 
+### 4.3 Payload Code Phase: the +1-Shifted Module Band (`0x2F0000–0x2FFFFF`)
+
+The decrypted payload follows `VA = 0x60000000 + file_offset` for almost the entire file, byte-verified
+against runtime dumps. One 1 MB window breaks the rule: inside **file `0x2F0000–0x2FFFFF`**
+(VA `0x602F0000–0x602FFFFF`) every machine-code function starts at an **odd** file offset, i.e. its
+true linked address is `0x60000000 + file_offset + 1`. Evidence (full census in
+[`toolchain_fingerprint_ac5.md`](toolchain_fingerprint_ac5.md) §3.1): locating the first 28 code bytes
+of every ARM Compiler 5 armlib function symbol in the payload gives 717 anchors; bucketed by parity,
+**all 59 anchors in this window are at `off%4 ∈ {1,3}`** while all 658 anchors outside it are at
+`off%4 ∈ {0,2}` (Thumb function entries are 2-aligned in their own link map, and the archives'
+`st_value` is 4-aligned for the matched members).
+
+Properties:
+
+* The shift is **confined** to the `0x2F0000` 1 MB window: anchors at `0x600ACE68–0x600ADBC0` below
+  and `0x60322174+` above are normal-phase; the shifted span runs from file `0x2F25B5`
+  (`__aeabi_memcpy4`) to `0x2F7E25` (`_fsub` end). The exact transition byte inside
+  `0x600ADBC0…0x2F25B5` cannot be pinned: no library anchors exist in the gap, and Thumb decode
+  quality is saturated at every 2-byte phase, so decode-scan methods cannot locate the switch.
+* The window is 1 MB-aligned, consistent with a separately-padded load segment copied by the
+  `App0` loader (the extra byte is absorbed by 0x00 padding; e.g. file `0x2F25AD` holds `ff 00`,
+  a pad, immediately before 16-bit code resumes).
+* Consequences: Thumb code in the window is 2-aligned under the **true** addressing (`VA ≡ 2 mod 4`
+  after the +1), PC-relative literal pools stay self-consistent (uniform shift), and cross-segment
+  `bl` instructions encode plain linked targets, which remain valid in both directions once the
+  real mapping is modeled.
+* **Ghidra cannot decode at odd addresses** — `disassemble_bytes` at `0x602F25B5` silently rounds
+  up to `0x602F25B6` and decodes a mid-instruction stream. The payload is therefore imported with
+  three memory blocks:
+  | Block | VA range | File range |
+  |---|---|---|
+  | main | `0x60000000–0x602EFFFF` | `0x000000–0x2EFFFF` |
+  | module (shifted) | `0x602F0000–0x602FFFFF` | `0x2EFFFF–0x2FFFFE` |
+  | runtime | `0x60300000–0x603565AF` | `0x300000–0x3565AF` |
+  In the shifted block `file_offset = VA − 0x60000000 − 1`; band functions land at even VAs
+  (`0x602F25B6` = `__aeabi_memcpy4`). The file byte at `0x2EFFFF` is mapped twice (once in each
+  adjacent block) and the trailing pad byte `0x2FFFFF` is not mapped to any VA.
+
+This band carries a **second, complete library stack** (ARMv5-M-class `c_p*.l` C library,
+`fz_ps.l`/`fj_ps.l`/`f_ps.l` soft-float, `m_ps.l` maths — 17 located functions, fingerprint §3.6),
+which is what identifies it as a separately-linked module/overlay region of the image.
+
 ---
 
 ## 5. Extracted Contents Inventory
@@ -172,6 +214,9 @@ All contents have been extracted into `vendor/mc101_sys_v182/extracts/` using `t
 * **`App1_Main.enc`** (3,499,440 B): The encrypted main application firmware payload.
 * **`footer.bin`** (64 B): Trailer containing the 4-byte CRC-32 and ASCII build stamp.
 * **`manifest.json`**: Structural metadata and parsed header fields.
+* **`App1_Main_decrypted.bin.blmap.json`** (698 KB): Precomputed branch/call map generated during
+  analysis: JSON object keyed by caller VA (hex string, e.g. `"0x60320096"`) → list of callee VAs
+  (decimal integers, e.g. `1613889572` = `0x60320144`). Useful for call-graph reconstruction.
 
 ### 5.2 `vendor/mc101_sys_v182/extracts/RPG69_C0C/` (Host QSPI Content - 12 Files)
 

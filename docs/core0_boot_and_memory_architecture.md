@@ -1,6 +1,6 @@
 # Core 0 Boot, Memory Architecture & Decryption Analysis
 
-This document details the reverse engineering findings regarding the Roland MC-101 (ESC2 SoC: Core 0 ARM Cortex-M4 r0p1 Host CPUID `0x410FC241`, Core 1 ARM Cortex-M4 r0p1 DSP CPUID `0x410FC241`) Core 0 boot process, on-the-fly QSPI hardware decryption, physical memory map, Sub-CPU button scanning, and the enhanced soft-decision receiver algorithms developed to exfiltrate firmware via multi-carrier audio modem.
+This document details the reverse engineering findings regarding the Roland MC-101 (BMC — Behaviour Modeling Core SoC: Core 0 ARM Cortex-M4F r0p1 Host CPUID `0x410FC241`, Core 1 ARM Cortex-M4 r0p1 DSP CPUID `0x410FC241`) Core 0 boot process, on-the-fly QSPI hardware decryption, physical memory map, Sub-CPU button scanning, and the enhanced soft-decision receiver algorithms developed to exfiltrate firmware via multi-carrier audio modem.
 
 > [!NOTE]
 > **Consolidated Master Reference**: For the complete system architecture, global memory map across all peripherals, Silicon Boot ROM disassembly, and undumped regions, refer to the master document: [`docs/system_architecture_and_boot_flow.md`](docs/system_architecture_and_boot_flow.md).
@@ -154,6 +154,45 @@ Idx  SDRAM File Addr   Src (Load)   Dst (Exec)   Length       Handler / Action  
 3. **Dirty Runtime `.data`**:
    - The range `0x602C99F4`–`0x6031279C` (`298,408` bytes, between the scatterload table and the BSS start) is in-place writable `.data` in SDRAM.
    - Dumps taken while the OS was running contain mutated task handles, semaphores, and initialized state flags. Booting from this dirty data will cause crashes unless pristine factory `.data` is used.
+
+### 4.2 DMA-Accelerated Scatter-Loader: `ScatterLoadAndLaunchKernel` (`0x60000040`)
+
+The scatter-load copy/zero-init handlers above are driven on this hardware by a **DMA-accelerated** routine, `ScatterLoadAndLaunchKernel` at `0x60000040` (Ghidra body `[0x60000040, 0x60000135]`; it ends with `b.w` to the kernel-launch tail at `0x60019946`). It is the functional equivalent of `__scatterload_copy` / `__scatterload_zeroinit`, issuing each region as a **pair** of DMA calls:
+
+- `WriteDmaFifo(dst, 0, src)` — a 0-length "prime" of the FIFO, then
+- `CopyToDmaFifoLocked(dst, len, lockWord)` — the real 64-byte-burst transfer; the lock/header word at `g_dwDmaLockWordA` (`0x2001FFFC`) / `g_dwDmaLockWordB` (`0x20027FFC`) is zeroed for the duration and restored.
+
+Both helpers reach the DMA MMIO registers through a literal pointer table at `0x600003CC` (`g_pDmaXferCntReg`/`StatusReg`/`SrcReg`/`DstReg`, `g_dwDmaCntBase = 0xA0FF0000`); the decompiler folds these to direct MMIO at `0x40001020`.
+
+This loader also services **Core 1** (`0x01100000` ITCM = `idm1`, `0x01140000` IPC) and the inter-core shared SRAM, which is why its destinations exceed the Core-0-only §4 table. The DMA transfer lengths (`0xD3C` SRAM data, `0x18EB8` SRAM BSS = entry 11, `0x200` on-chip BSS 2 = entry 13, `0x84D864` SDRAM BSS = entry 7, `0x10000` ITCM BSS = entry 10) map directly to §4. The DMA regions are grouped by contiguous load image, so a single DMA length can span several §4 rows.
+
+**Literal-pool layout** (`0x600002C4`–`0x600003C4`): the DMA operands are PC-relative literal words (`g_dwLitNN_*` in Ghidra), each a `dst` / `len` / `src` triple per scatter site. The tail literals at `0x600003C0` (`0x01050800` = initial MSP) and `0x600003C4` (`0xE000ED08` = SCB->VTOR), plus `0x600002C4` (`0x01000000` = VTOR value), feed the launch sequence: set MSP → `PlatformInitPreKernel` (`0x6001993C`) → write VTOR = `0x01000000` → tail-jump to `KernelMainEntry` (`0x01008F28`).
+
+**Launch-tail veneer table** (`0x6001993C`+): the loader lives in SDRAM (`0x60019xxx`) and its far-call targets are the ITCM kernel (`0x0100xxxx`), beyond the ±16 MB `bl` range, so armlink emits a run of **long-branch veneers** (`movw r12,#lo16(target|T); movt r12,#hi16; bx r12`, forwarding AAPCS `r0-r3`). The two the scatter-loader uses:
+
+| Veneer | Target | Role |
+|---|---|---|
+| `0x6001993C` `PlatformInitPreKernel` | `0x0100C954` | Pre-kernel init dispatcher (called via `bl` @ `0x60000122`); forwards to the ITCM overlay |
+| `0x60019946` `KernelLaunchTail` | `0x01008F28` `KernelMainEntry` | Final kernel launch (tail `b.w` @ `0x60000132`, never returns) |
+
+More veneers follow (`0x60019950`→`0x0100F960`, `0x6001995A`→`0x0100C93E`, …). These are linker artifacts, not hand-written code.
+
+### 4.3 The ITCM kernel entry (`KernelInitEarly` / `KernelMainEntry`)
+
+The veneer targets live in the **`C0_ITCM_KERNEL`** block (`0x01000400–0x0104309F`), which carries real backing bytes from the App1 image. (In the Listing, the huge `OVL_QSPI0_C0C_FILEVIEW_01000000` overlay shadows this range, so the disassembly panel shows `undefined`; the decompiler and `read_memory` read the kernel bytes correctly. Creating a function at the target makes Ghidra disassemble the real Thumb code — no overlay-selection step is needed for documentation.)
+
+- **`KernelInitEarly`** (`0x0100C954`, called via `PlatformInitPreKernel`): `mov r4,pc` → `bl FUN_0100dbf0` → `bl FUN_0100c900` → `bx r4`. Both callees are 2-byte `bx lr` return stubs in this dump. Returns to the loader, which then sets MSP and VTOR.
+- **`KernelMainEntry`** (`0x01008F28`, tail-jump target, never returns), in order:
+  1. **IPC mailbox init**: `*(0x60F00000) = 0x60F00008` (head self-link); `*(0x60F00004) = 0x61000000` (`g_pC1SdramBase`, Core 1 SDRAM) — the Core0↔Core1 IPC mailbox (the `0x60F000xx` window has no file backing → labels only).
+  2. **Fault-status clear**: `SCB->CFSR = 0`; `SCB->HFSR = 0x10F00000` (W1C FORCED|VECTASSERT).
+  3. `SCB->CCR |= 2` (**STKALIGN**); `SCB->ACR |= 0x00F00000` (implementation-defined standby/power bits).
+  4. `SCB->FPCCR = 0xC000017A` (ASPEN|LSPEN FP lazy stacking).
+  5. `bl` via veneer literal (`0x6001995A`) → `FUN_0100c93e` (kernel hw init: `FUN_0100d924` + `FUN_0100d9f0(&0x20000204)`).
+  6. Infinite idle loop (OS parks here).
+
+  Its literal pool at `0x01008F78–0x01008F9C` is named in Ghidra as `g_dwLit00_IpcMboxSelf` … `g_dwLit09_FPCCRval`; the SCB registers are globals `g_dwSCB_CCR/CFSR/HFSR/ACR/FPCCR`.
+
+**Full launch-tree documentation** (function map, pool internals, TCB layout/task lifecycle, interrupt & tick setup, module table, console chain): see **[core0_tkernel_boot_tree.md](core0_tkernel_boot_tree.md)** — all 47 functions of the tree rooted here are fully documented in the Ghidra project.
 
 ---
 
@@ -336,3 +375,47 @@ The complete cryptographic key derivation mechanism was reversed from `App0` (`0
 The key derivation algorithm was further proven on physical flash partition `App0_UPD` (`vendor/mc101_sys_v182/dumps/physical_sector0_768k.bin` offset `0x40000`):
 - Container Word 21 specifies **Key Index `0xB5` (181)**.
 - Decryption of `App0_UPD` payload yielded the exact same CRT0 entry point (`0x680148AE`), confirming the key table applies across all Roland ESC2 firmware partitions.
+
+---
+
+## 9. Core-1 release + Chip-1 (QSPI1) load map (2026-11-22, from IPC worklog `mc-1r1/DISPLAY.md` §7–§8, hardware-verified)
+
+### 9.1 Kernel blob extent (refines §4.3)
+App1 file `0x311C3C..0x35583C` maps linearly to kernel VA `0x0100_0000..~0x0104_3C00`
+(`kernelVA = App1VA − 0x6031_1C3C + 0x0100_0000`) — consistent with the
+`C0_ITCM_KERNEL` block `0x01000400–0x0104309F`. App1's kernel-svc veneers live in bands
+around `0x6001_99xx..0x6001_A9xx` (`movw/movt/bx ip` → kernel VA); literal pools holding
+`0x0100_xxxx..0x0104_xxxx` words are veneer targets (kernel-svc pointers).
+
+### 9.2 Core-1 (SHARC1) release = SMC1 command pair, not SYSCON
+- SMC1 core-control block **`0x4110_0000`** (`+0x10` CMD/STATUS bit31; SMC1 ID `0x3002`
+  @ `0x8C00_3002`, SMC2 ID `0x3000` @ `0x9C00_3000`). Release sequence (App1 island
+  `0x6005_03BC..0x6005_047C`): **`[0x4110_0010]=5` → poll bit31 → `=0x16`**.
+  No `0x4000_0000`/`0x4010_0040` writes exist in ROM/App0-boot/App0UPD/App1.
+- **`0x0C00_0000` is the SMC1 MSH window onto SDRAM1** (phys `0x6100_0000`, 32 MiB):
+  window descriptors `0x4118_6040/6060`, offset reg `[0x411C_0400] = −0x5800_0000`
+  (`App1 0x6003_DE52..0x6003_DF1C`). The `"QSPI"` magic seen at `0x0C00_0020` is the
+  Chip-1 image header *inside SDRAM1*, not an MMIO signature. SDRAM ctrl `0x4120_0000`
+  (`+0xE0/+0xE4` busy-bit31 poll, `+0xEC=0x30`).
+
+### 9.3 QSPI1 (Chip 1) — SFC1 family map
+- **QSPI1 SFC = `0x4003_2000`**, its DMA = `0x4003_0000` (descriptor
+  `+0x10 + ch*16`; control = `0x1200_0000 | (class<<20) | (lines−1)`, class 8 =
+  single-line, bit31 = transfer-in-progress; peripheral FIFO port = SFC`+0x50`).
+  SFC regs: `+0x00` status (bit1 busy, cold = 1/0x20/0xC2), `+0x14` bit1/2 busy,
+  `+0x1c` bit1 = kick, `+0x3a` mode bits0-1, `+0x3b` phase class, `+0x4c` bits0xF0 bus
+  class (0xF0/0xC0/0x80 = single/dual/quad) + bit0x300 DMA arm, `+0x04/08/0C/10`
+  channel timing (init `(v&~0xFE00)+0x400, |=0x100`, gate `[0x4002_6000+0x48]`).
+- **SFC0 (boot flash) = `0x4000_4000`** (+IDMA `0x4000_1000`); **SFC1 = `0x4003_C000`**
+  (`+0x18` clock counter = loader timestamp). QSPI1 has **no AXI/XIP window**; reads are
+  command (`0x03` + 24-bit addr via `+0x50`) + DMA. No QSPI1 pinmux writes exist.
+- Device-block family **`0x4001_0000 + dev*72`** (SPM driver table; ROM inits
+  `(0x4001_0000, 0x200)`): `+0x00` status pointer, `+0x28` SFC reg-base ptr,
+  `+0x2C` ctx (SDRAM scratch `0x4264_0000` for QSPI1 / `0x4208_0000` SFC0),
+  `+0x30` DMA base, `+0x34` DMA channel, `+0x38` mode index.
+- **Chip-1 container** = "Roland QSPI Filesystem Container": magic `"QSPI"` @ flash 0x0,
+  TOC 32-B entries (`16-char name, u32 offset, u32 size, u16 cksum`); v1.82:
+  `idm1.bin` @ `0x1000` (0x3B084) → ITCM `0x0110_0000` (CPU copy), `sdram1.bin` @
+  `0x3D000` (0x389A3C) → SDRAM1 `0x6100_0000`.
+- Panel link = serial channel 7 `0x4002_2C00` (STM32G0): backlight cmd `0x6B`; ARM text
+  write fn `0x6000_6C7C` — see `mc-1r1/DISPLAY.md` §6.

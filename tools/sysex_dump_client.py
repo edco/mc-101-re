@@ -982,7 +982,7 @@ def read_sys_regs_cli(dev_path: str | None = None):
         if shcsr & (1 << 17): shcsr_flags.append("BUSFAULTENA")
         if shcsr & (1 << 18): shcsr_flags.append("USGFAULTENA")
         print(f"[*] SHCSR    (0xE000ED24): 0x{shcsr:08X} -> [{', '.join(shcsr_flags) or 'NONE'}]")
-
+F
         print(f"[*] CFSR     (0xE000ED28): 0x{cfsr:08X} (MMFSR: 0x{cfsr & 0xFF:02X}, BFSR: 0x{(cfsr >> 8) & 0xFF:02X}, UFSR: 0x{(cfsr >> 16) & 0xFFFF:04X})")
         print(f"[*] HFSR     (0xE000ED2C): 0x{hfsr:08X} (FORCED: {(hfsr >> 30) & 1}, VECTTBL: {(hfsr >> 1) & 1})")
         print(f"[*] MMFAR    (0xE000ED34): 0x{mmfar:08X}")

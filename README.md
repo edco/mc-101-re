@@ -2,6 +2,10 @@
 
 Reverse engineering documentation, firmware analysis tools, and memory dumper payloads for the Roland MC-101 groovebox (symmetrical dual-core ARM Cortex-M4 architecture: Core 0 host processor and Core 1 sound engine).
 
+> **Reimplementation roadmap:** for the current analysis status and what to work on next,
+> start at [`docs/ROADMAP.md`](docs/ROADMAP.md) — the entry point that links to the
+> architecture docs, the operating rules, the subsystem models, and the coverage tools.
+
 ---
 
 ## Prerequisites
@@ -151,6 +155,29 @@ This tool:
    ```
 
 To flash this custom Core 0 host build onto the device, copy `build/RPG69_C0A_up.bin` to the root of an SD card, insert it into the MC-101, hold `[SHIFT]`, and power on into update mode.
+
+---
+
+## Recreating the Ghidra Project
+
+Two things about this project have opposite rules:
+
+- **The memory map is reproducible.** It is generated from vendor artifacts by a script, so anyone who owns an MC-101 can dump their own firmware, run the command below, and get the identical 30-block layout as a starting point for their own analysis. Its only inputs are the files the sections above produce — `vendor/mc101_sys_v182/dumps/bootrom_full_16k.bin`, `dumps/physical_sector0_768k.bin`, and the `extracts/` outputs (`App1_Main_decrypted.bin`, the Core 1 `idm1.bin`/`sdram1.bin`, the decrypted `App0_UPD` payload) — so your own extract yields your own map. Recreate it freely.
+- **The documentation is not reproducible.** Function names, plate and EOL comments, global-structure notes and the analysis records are the product of hundreds of hours of work across 207 documentation batches. The generator writes none of it, so there is no command that rebuilds it. `ghidra_project/` is therefore **git-tracked**, and the committed copy is the only record of that work. Never treat it as a disposable build artifact: deleting it and regenerating destroys the documentation permanently. If you want a clean slate, keep the tracked project intact and point a separate `project_location` at your own extract.
+
+The verified 30-block memory map can be rebuilt from the vendor artifacts with Ghidra 12.1.2 and PyGhidra 3.1.0. If Ghidra is installed somewhere other than the default path below, set `GHIDRA_INSTALL` (and optionally `PYGHIDRA_PYTHON`) first:
+
+```bash
+R="$(git rev-parse --show-toplevel)"; I="${GHIDRA_INSTALL:-$HOME/dev/reverse-engineering/tools/ghidra_12.1.2_PUBLIC}"; PY="${PYGHIDRA_PYTHON:-$HOME/.config/ghidra/$(basename "$I")/venv/bin/python3}"; "$PY" -c 'import sys,tempfile; from pathlib import Path; import pyghidra; I=Path(sys.argv[1]); R=Path(sys.argv[2]); T=Path(tempfile.gettempdir())/"MC101_sys_v182"; P=R/"ghidra_project"; T.write_bytes(b"\0"*4); pyghidra.start(install_dir=I); pyghidra.run_script(T,R/"tools/ghidra/setup_ghidra_layout.py",project_location=P,project_name="MC101_sys_v182",script_args=[str(R),"--clean"],analyze=False,lang="ARM:LE:32:Cortex",loader="ghidra.app.util.opinion.BinaryLoader",program_name="MC101_sys_v182",nested_project_location=False,install_dir=I)' "$I" "$R"
+```
+
+This creates or rebuilds `ghidra_project/MC101_sys_v182.gpr` (and the adjacent `.rep` directory). The `--clean` argument removes any existing memory blocks first, so the command is idempotent with respect to the **memory map**. The resulting program is `MC101_sys_v182` with language `ARM:LE:32:Cortex` and 30 memory blocks (24 physical plus 6 overlays).
+
+The command builds layout only: it runs with `analyze=False`, writes no function names, comments, bookmarks, or typedefs, and reproduces none of the documentation. The documentation lives inside the project's data store (`.rep/idata/00/~*.db/db.*.gbf`), which is why the directory is committed rather than ignored — the previous blanket `ghidra_project/` ignore rule hid that work. Ghidra's transient files are ignored instead: locks (`*.lock*`), journals and backups (`*.bak`), scratch files (`tmp*`), and the empty `.rep/user/` layout. Note that `.rep/temp/` and `~journal.dat` are not matched by those rules — a `temp` directory is not covered by `tmp*` — so stage project changes explicitly rather than with `git add -A`. Everything else under `ghidra_project/` is tracked.
+
+Tracking this work has a cost. The committed payload is 149 MB of binary GBF across three program streams, which zlib-compresses to ~54 MB: that commit grew `.git` from 230 MB to 284 MB. Ghidra rewrites these streams wholesale when the program is saved, and there is little for delta compression to reuse between versions, so expect a comparable cost on each project commit — commit at documentation milestones rather than after every script run.
+
+The working analysis copy in that project is the flat import **`App1_Main_decrypted.bin`**, which carries the same layout (30 script blocks plus 4 hand-added segments: `C0_SDRAM_APP1_shifted@0x602F0000`, `C0_SDRAM_APP1.split.split@0x60300000`, `EXT_0A180000@0x0A180000`, `KernelCtl@0x41100000`) and is the **only program open in the GhidraMCP server** (127.0.0.1:8089). It is the sole documentation target — the project's third program, `RPG68_C0A_clean_decrypted.bin`, is the MC-707 (RPG68) sibling firmware, kept as a read-only cross-reference. See `docs/toolchain_fingerprint_ac5.md` §0 for the full scope rules. Per-segment documentation coverage can be re-probed live with `python3 tools/ghidra/coverage_probe.py`.
 
 ---
 
